@@ -93,8 +93,8 @@
 # Rank-(1, ..., 1) T-HOSVD of the tangent vector (a, w_1, ..., w_d) added to
 # the base point, returned as a component with unit factors. The mode-k
 # unfolding has its column space in span(u_k, w_k), so its leading singular
-# vector comes from a 2 x 2 eigenproblem. The C++ function
-# exact_tangent_hosvd() computes the same retraction for decomposition.
+# vector comes from a 2 x 2 eigenproblem. The C++ function tangent_hosvd()
+# computes the same retraction in the compiled sweeps.
 .retract_tangent_vectors <- function(U, a, w) {
   b <- vapply(w, function(wk) {
     scale <- max(abs(wk))
@@ -270,8 +270,7 @@
 }
 
 .tensor_tangent_statistics <- function(X, target, U, dims, output_order,
-                                       include_gram = FALSE,
-                                       full_gram = TRUE) {
+                                       include_gram = FALSE) {
   factors <- .tensor_tangent_factors(X, U, dims, output_order)
   rhs <- .tensor_tangent_rhs(target, factors$B_out, factors$A_in)
   if (!include_gram) return(list(rhs = rhs))
@@ -279,50 +278,17 @@
   df_out <- ncol(factors$B_out)
   df_in <- ncol(factors$A_in)
   df <- df_out + df_in - 1L
-  gram <- NULL
-  if (full_gram) {
-    gram <- matrix(0, df, df)
-    gram[1L, 1L] <- gram_in[1L, 1L]
-    if (df_out > 1L) {
-      oi <- 2L:df_out
-      gram[oi, oi] <- diag(gram_in[1L, 1L], length(oi))
-    }
-    if (df_in > 1L) {
-      ii <- (df_out + 1L):df
-      gram[1L, ii] <- gram_in[1L, -1L]
-      gram[ii, 1L] <- gram_in[-1L, 1L]
-      gram[ii, ii] <- gram_in[-1L, -1L, drop = FALSE]
-    }
-  }
-  list(rhs = rhs, gram = gram, gram_in = gram_in,
-       df_out = df_out, df_in = df_in)
-}
-
-# RGN normal equation for a tensor response. The output-mode coordinates
-# decouple: their Gram block is ||X u_in||^2 times the identity. The
-# coordinate a and the input-mode coordinates have Gram matrix t(A_in) A_in.
-.solve_tensor_tangent <- function(statistics, ridge = 0) {
-  df_out <- statistics$df_out
-  df_in <- statistics$df_in
-  df <- df_out + df_in - 1L
-  result <- numeric(df)
-  joint <- c(1L, if (df_in > 1L) (df_out + 1L):df else integer())
-  gram <- statistics$gram_in
-  if (ridge > 0) gram <- gram + ridge * diag(df_in)
-  result[joint] <- tryCatch(
-    solve(gram, statistics$rhs[joint]),
-    error = function(e) stop(
-      "The restricted tangent normal operator is singular; use a better ",
-      "start or set a positive `ridge` in segre_control().",
-      call. = FALSE
-    )
-  )
+  gram <- matrix(0, df, df)
+  gram[1L, 1L] <- gram_in[1L, 1L]
   if (df_out > 1L) {
-    denom <- statistics$gram_in[1L, 1L] + ridge
-    if (!is.finite(denom) || denom <= .Machine$double.eps) {
-      stop("The output tangent curvature is singular.", call. = FALSE)
-    }
-    result[2L:df_out] <- statistics$rhs[2L:df_out] / denom
+    oi <- 2L:df_out
+    gram[oi, oi] <- diag(gram_in[1L, 1L], length(oi))
   }
-  result
+  if (df_in > 1L) {
+    ii <- (df_out + 1L):df
+    gram[1L, ii] <- gram_in[1L, -1L]
+    gram[ii, 1L] <- gram_in[-1L, 1L]
+    gram[ii, ii] <- gram_in[-1L, -1L, drop = FALSE]
+  }
+  list(rhs = rhs, gram = gram)
 }

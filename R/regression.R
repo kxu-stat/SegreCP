@@ -161,8 +161,7 @@ segre_regress <- function(
   predictions <- lapply(components, function(comp) {
     .apply_rank1_operator(comp, X_work, split)$prediction
   })
-  prediction <- Reduce(`+`, predictions)
-  residual <- prediction - Y_work
+  residual <- Reduce(`+`, predictions) - Y_work
   objective <- numeric(control$max_iter + 1L)
   objective[[1L]] <- 0.5 * sum(residual * residual)
   accepted_steps <- matrix(NA_real_, control$max_iter, rank)
@@ -173,101 +172,86 @@ segre_regress <- function(
 
   for (iteration in seq_len(control$max_iter)) {
     order_i <- .component_update_order(components, control)
-    for (i in order_i) {
+    if (method == "rgn" || control$step_rule %in% c("fixed", "diminishing")) {
+      # All components in one compiled sweep (src/kernels.cpp).
+      alpha <- .step_at(control, iteration)
+      sweep <- regression_sweep_cpp(
+        X_work, Y_work, components, as.integer(order_i), output_order,
+        method == "rgn", alpha, control$ridge
+      )
+      components <- sweep$components
+      residual <- sweep$residual
+      if (method == "rgd") {
+        accepted_steps[iteration, order_i] <- alpha
+      } else {
+        normal_condition[iteration, ] <- vapply(
+          sweep$grams, kappa, numeric(1L), exact = FALSE
+        )
+      }
+    } else for (i in order_i) {
+      # RGD with backtracking or the exact quadratic step: one component at a
+      # time.
       old_component <- components[[i]]
       old_prediction <- predictions[[i]]
-
-      if (method == "rgd") {
-        need_gram <- control$step_rule == "exact_quadratic"
-        gradient <- .regression_gradient_stats(
-          X_work, residual, old_component, internal_dims, output_order,
-          need_gram = need_gram
-        )
-        base <- c(old_component$lambda,
-                  numeric(length(gradient$rhs) - 1L))
-        context <- .prepare_tangent_retraction(
-          old_component$U, base, -gradient$rhs
-        )
-        alpha <- .step_at(control, iteration)
-        if (control$step_rule == "exact_quadratic") {
-          numerator <- sum(gradient$rhs * gradient$rhs)
-          denominator <- as.numeric(crossprod(
-            gradient$rhs, gradient$gram %*% gradient$rhs
-          ))
-          if (is.finite(denominator) && denominator > .Machine$double.eps) {
-            alpha <- numerator / denominator
-          }
-          alpha <- min(max(alpha, 1e-10), 1e2)
+      need_gram <- control$step_rule == "exact_quadratic"
+      gradient <- .regression_gradient_stats(
+        X_work, residual, old_component, internal_dims, output_order,
+        need_gram = need_gram
+      )
+      base <- c(old_component$lambda,
+                numeric(length(gradient$rhs) - 1L))
+      context <- .prepare_tangent_retraction(
+        old_component$U, base, -gradient$rhs
+      )
+      alpha <- .step_at(control, iteration)
+      if (control$step_rule == "exact_quadratic") {
+        numerator <- sum(gradient$rhs * gradient$rhs)
+        denominator <- as.numeric(crossprod(
+          gradient$rhs, gradient$gram %*% gradient$rhs
+        ))
+        if (is.finite(denominator) && denominator > .Machine$double.eps) {
+          alpha <- numerator / denominator
         }
+        alpha <- min(max(alpha, 1e-10), 1e2)
+      }
 
-        if (control$step_rule == "backtracking") {
-          loss_old <- 0.5 * sum(residual * residual)
-          gradient_norm_sq <- sum(gradient$rhs * gradient$rhs)
-          partial <- residual - old_prediction
-          best <- list(component = old_component,
-                       prediction = old_prediction,
-                       residual = residual,
-                       loss = loss_old, step = 0)
-          for (attempt in seq_len(control$max_backtracks)) {
-            candidate_component <- .apply_prepared_retraction(context, alpha)
-            candidate_prediction <- .apply_rank1_operator(
-              candidate_component, X_work, split
-            )$prediction
-            candidate_residual <- partial + candidate_prediction
-            loss_new <- 0.5 * sum(candidate_residual * candidate_residual)
-            if (loss_new < best$loss) {
-              best <- list(component = candidate_component,
-                           prediction = candidate_prediction,
-                           residual = candidate_residual,
-                           loss = loss_new, step = alpha)
-            }
-            if (loss_new <= loss_old - control$armijo * alpha *
-                gradient_norm_sq) break
-            alpha <- alpha * control$backtrack_factor
-          }
-          new_component <- best$component
-          new_prediction <- best$prediction
-          residual <- best$residual
-          alpha <- best$step
-        } else {
-          new_component <- .apply_prepared_retraction(context, alpha)
-          new_prediction <- .apply_rank1_operator(
-            new_component, X_work, split
+      if (control$step_rule == "backtracking") {
+        loss_old <- 0.5 * sum(residual * residual)
+        gradient_norm_sq <- sum(gradient$rhs * gradient$rhs)
+        partial <- residual - old_prediction
+        best <- list(component = old_component,
+                     prediction = old_prediction,
+                     residual = residual,
+                     loss = loss_old, step = 0)
+        for (attempt in seq_len(control$max_backtracks)) {
+          candidate_component <- .apply_prepared_retraction(context, alpha)
+          candidate_prediction <- .apply_rank1_operator(
+            candidate_component, X_work, split
           )$prediction
-          residual <- residual + new_prediction - old_prediction
+          candidate_residual <- partial + candidate_prediction
+          loss_new <- 0.5 * sum(candidate_residual * candidate_residual)
+          if (loss_new < best$loss) {
+            best <- list(component = candidate_component,
+                         prediction = candidate_prediction,
+                         residual = candidate_residual,
+                         loss = loss_new, step = alpha)
+          }
+          if (loss_new <= loss_old - control$armijo * alpha *
+              gradient_norm_sq) break
+          alpha <- alpha * control$backtrack_factor
         }
-        accepted_steps[iteration, i] <- alpha
+        new_component <- best$component
+        new_prediction <- best$prediction
+        residual <- best$residual
+        alpha <- best$step
       } else {
-        # RGN: least squares over the tangent space at T_i with the other
-        # components fixed. Its solution is T_i - Delta_i, where Delta_i solves
-        # the RGN normal equation of the paper.
-        target <- Y_work - (prediction - old_prediction)
-        if (ncol(Y_work) == 1L) {
-          tangent_design <- .compute_tangent_design(X_work, old_component$U)
-          solved <- .solve_scalar_tangent(
-            tangent_design, target, control$ridge
-          )
-          coordinates <- solved$solution
-          normal_condition[iteration, i] <- solved$condition
-        } else {
-          statistics <- .tensor_tangent_statistics(
-            X_work, target, old_component$U, internal_dims, output_order,
-            include_gram = TRUE, full_gram = FALSE
-          )
-          coordinates <- .solve_tensor_tangent(statistics, control$ridge)
-          joint_gram <- statistics$gram_in
-          if (control$ridge > 0) joint_gram <- joint_gram +
-            control$ridge * diag(statistics$df_in)
-          normal_condition[iteration, i] <- kappa(joint_gram, exact = FALSE)
-        }
-        new_component <- .retract_tangent_coordinates(
-          old_component$U, coordinates
-        )
+        new_component <- .apply_prepared_retraction(context, alpha)
         new_prediction <- .apply_rank1_operator(
           new_component, X_work, split
         )$prediction
         residual <- residual + new_prediction - old_prediction
       }
+      accepted_steps[iteration, i] <- alpha
 
       if (!is.finite(new_component$lambda) ||
           new_component$lambda <= .Machine$double.eps) {
@@ -276,7 +260,6 @@ segre_regress <- function(
       }
       components[[i]] <- new_component
       predictions[[i]] <- new_prediction
-      prediction <- prediction + new_prediction - old_prediction
     }
 
     objective[[iteration + 1L]] <- 0.5 * sum(residual * residual)
@@ -307,12 +290,10 @@ segre_regress <- function(
   public_components <- .validate_components(
     public_components, public_dims, rank
   )
-  # Fitted values on the scale of the data. Without normalization the stored
-  # component predictions are reused.
-  fitted_values <- if (normalization == 1) Reduce(`+`, predictions) else
-    Reduce(`+`, lapply(components, function(comp) {
-      .apply_rank1_operator(comp, X_original, split)$prediction
-    }))
+  # Fitted values on the scale of the data.
+  fitted_values <- Reduce(`+`, lapply(components, function(comp) {
+    .apply_rank1_operator(comp, X_original, split)$prediction
+  }))
   residual_values <- Y_original - fitted_values
 
   structure(list(
@@ -379,21 +360,6 @@ cp_regression <- segre_regress
     X, residual, component$U, dims, output_order,
     include_gram = need_gram
   )
-}
-
-.solve_scalar_tangent <- function(design, target, ridge) {
-  gram <- crossprod(design)
-  if (ridge > 0) gram <- gram + ridge * diag(ncol(design))
-  rhs <- as.numeric(crossprod(design, target))
-  solution <- tryCatch(
-    solve(gram, rhs),
-    error = function(e) stop(
-      "The restricted tangent normal operator is singular; use a better ",
-      "start or set a positive `ridge` in segre_control().",
-      call. = FALSE
-    )
-  )
-  list(solution = solution, condition = kappa(gram, exact = FALSE))
 }
 
 .coefficient_moment <- function(X, Y, input_dims, output_dims,

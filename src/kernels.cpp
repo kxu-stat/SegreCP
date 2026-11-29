@@ -1,4 +1,7 @@
+#define USE_FC_LEN_T
 #include <Rcpp.h>
+#include <R_ext/BLAS.h>
+#include <R_ext/Lapack.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -14,9 +17,12 @@ using namespace Rcpp;
 //   make_rank1_vec_cpp                   dense rank-one tensor
 //   update_rank1_cache_inplace_cpp       replace a component in the residual
 //   initialize_decomposition_state_cpp   residual and caches at the start
+//   decomposition_contractions_cpp       residual contractions at the start
 //   rgd_sweep_gs_batch_cpp               one RGD iteration over all components
 //   modewise_design_fibres_cpp           regression design contracted with
 //                                        all factors but one
+//   regression_sweep_cpp                 one RGD or RGN iteration over all
+//                                        components (regression)
 
 // Projection of the tensor Tvec onto the tangent space at u_1 x ... x u_d:
 //   sum_k u_1 x ... x g_k x ... x u_d - (d - 1) <T, u> u,
@@ -101,45 +107,21 @@ NumericVector tangent_proj_cpp(NumericVector Tvec, List Ulist) {
 }
 
 
-// Rank-(1, ..., 1) T-HOSVD of the RGD proposal
-//   Z = lambda_i u - alpha * P(R) = a u + sum_k u_1 x ... x w_k x ... x u_d,
-// with u = u_1 x ... x u_d, P the tangent projection at u, g_k the
-// contractions of the residual R with all factors but u_k, lambda_full =
-// <R, u>, and w_k = -alpha (g_k - lambda_full u_k), which is orthogonal to
-// u_k. The mode-k unfolding of Z has its column space in span(u_k, w_k), so
-// its leading left singular vector comes from a 2 x 2 eigenproblem, solved
-// here in closed form.
-static void exact_tangent_hosvd(
+// Rank-(1, ..., 1) T-HOSVD of the tangent proposal
+//   Z = a u + sum_k u_1 x ... x w_k x ... x u_d,
+// with u = u_1 x ... x u_d, w_k orthogonal to u_k and b_k = ||w_k||. The
+// mode-k unfolding of Z has its column space in span(u_k, w_k), so its leading
+// left singular vector comes from a 2 x 2 eigenproblem, solved here in closed
+// form.
+static void tangent_hosvd(
     const std::vector< std::vector<double> >& U0,
-    const std::vector< std::vector<double> >& g,
-    double lambda_i, double alpha, double lambda_full,
+    double a,
+    const std::vector< std::vector<double> >& w,
+    const std::vector<double>& b,
     std::vector< std::vector<double> >& Unew,
     double& lambda_new) {
   const int d = U0.size();
-  std::vector< std::vector<double> > w(d);
-  std::vector<double> b(d, 0.0), ccoef(d, 1.0), scoef(d, 0.0);
-
-  // In exact arithmetic g_k - lambda_full u_k is perpendicular to u_k.
-  // Re-orthogonalise to remove contraction roundoff and transfer the tiny
-  // parallel part back into the shared scale coefficient, preserving Z.
-  double a = lambda_i - alpha * lambda_full;
-  for (int k = 0; k < d; ++k) {
-    const int pk = U0[k].size();
-    w[k].resize(pk);
-    double parallel = 0.0;
-    for (int j = 0; j < pk; ++j) {
-      w[k][j] = -alpha * (g[k][j] - lambda_full * U0[k][j]);
-      parallel += U0[k][j] * w[k][j];
-    }
-    a += parallel;
-    double w_nrm = 0.0;
-    for (int j = 0; j < pk; ++j) {
-      w[k][j] -= parallel * U0[k][j];
-      w_nrm = std::hypot(w_nrm, w[k][j]);
-    }
-    b[k] = w_nrm;
-  }
-
+  std::vector<double> ccoef(d, 1.0), scoef(d, 0.0);
   double total_b2 = 0.0;
   for (int k = 0; k < d; ++k) total_b2 += b[k] * b[k];
   Unew.resize(d);
@@ -179,6 +161,43 @@ static void exact_tangent_hosvd(
   lambda_new = a * pre[d];
   for (int k = 0; k < d; ++k)
     lambda_new += b[k] * scoef[k] * pre[k] * suf[k + 1];
+}
+
+// The T-HOSVD of the RGD proposal Z = lambda_i u - alpha * P(R), with P the
+// tangent projection at u, g_k the contractions of the residual R with all
+// factors but u_k, and lambda_full = <R, u>: a = lambda_i - alpha *
+// lambda_full and w_k = -alpha (g_k - lambda_full u_k).
+static void exact_tangent_hosvd(
+    const std::vector< std::vector<double> >& U0,
+    const std::vector< std::vector<double> >& g,
+    double lambda_i, double alpha, double lambda_full,
+    std::vector< std::vector<double> >& Unew,
+    double& lambda_new) {
+  const int d = U0.size();
+  std::vector< std::vector<double> > w(d);
+  std::vector<double> b(d, 0.0);
+
+  // In exact arithmetic g_k - lambda_full u_k is perpendicular to u_k.
+  // Re-orthogonalise to remove contraction roundoff and transfer the tiny
+  // parallel part back into the shared scale coefficient, preserving Z.
+  double a = lambda_i - alpha * lambda_full;
+  for (int k = 0; k < d; ++k) {
+    const int pk = U0[k].size();
+    w[k].resize(pk);
+    double parallel = 0.0;
+    for (int j = 0; j < pk; ++j) {
+      w[k][j] = -alpha * (g[k][j] - lambda_full * U0[k][j]);
+      parallel += U0[k][j] * w[k][j];
+    }
+    a += parallel;
+    double w_nrm = 0.0;
+    for (int j = 0; j < pk; ++j) {
+      w[k][j] -= parallel * U0[k][j];
+      w_nrm = std::hypot(w_nrm, w[k][j]);
+    }
+    b[k] = w_nrm;
+  }
+  tangent_hosvd(U0, a, w, b, Unew, lambda_new);
 }
 
 // One RGD update of the component lambda_i u_1 x ... x u_d, with residual
@@ -443,191 +462,172 @@ List initialize_decomposition_state_cpp(NumericVector observed,
     Named("objective") = static_cast<double>(0.5L * residual_sq));
 }
 
-// One RGD iteration (step alpha; RGN for alpha = 1) over all components,
-// updated one at a time in the order order_i (one-based), each with the
-// residual that includes the components already updated in this iteration.
-//
-// 1. One pass over the residual computes the contractions of every
-//    component (as in rgd_step_fused_cpp).
-// 2. Before component i is updated, the change of each earlier component j,
-//    from T_j to T_j', is added to these contractions exactly:
-//    <T_j' - T_j, ...> needs only inner products of factors, O(r^2 sum p_k)
-//    operations in total.
-// 3. One pass updates the residual and the caches.
-//
-// The result equals updating the components one at a time with
-// rgd_step_fused_cpp up to rounding. When the residual is so small that the
-// corrections in step 2 could lose accuracy, the components are updated one
-// at a time instead. previous_objective, if given, is 0.5 ||residual||^2 and
-// saves one pass. residual and cache_list are modified in place; the returned
-// factors are new vectors.
-// [[Rcpp::export]]
-List rgd_sweep_gs_batch_cpp(NumericVector residual, List cache_list,
-                           List components, IntegerVector order_i,
-                           double alpha,
-                           Nullable<NumericVector> previous_objective = R_NilValue) {
-  IntegerVector dims = residual.attr("dim");
-  const int d = dims.size(), r = components.size();
-  const R_xlen_t N = residual.size();
-  if (d < 2 || r < 1 || cache_list.size() != r || order_i.size() != r)
-    stop("Invalid dimensions, caches, or update order for a GS sweep.");
-  if (!std::isfinite(alpha) || alpha <= 0.0)
-    stop("The GS step size must be positive and finite.");
-  R_xlen_t expected = 1;
-  for (int k = 0; k < d; ++k) {
-    if (dims[k] < 1) stop("Tensor mode dimensions must be positive.");
-    expected *= dims[k];
-  }
-  if (expected != N) stop("Residual length does not match its dimensions.");
-  std::vector<int> order(r), seen(r, 0);
-  for (int s = 0; s < r; ++s) {
-    if (order_i[s] == NA_INTEGER || order_i[s] < 1 || order_i[s] > r)
-      stop("order_i must be a one-based component permutation.");
-    const int i = order_i[s] - 1;
-    if (seen[i])
-      stop("order_i must be a one-based component permutation.");
-    order[s] = i; seen[i] = 1;
-  }
+typedef std::vector< std::vector<double> > FactorVectors;
 
-  typedef std::vector< std::vector<double> > FactorVectors;
-  std::vector<FactorVectors> U(r, FactorVectors(d)), g(r, FactorVectors(d));
-  std::vector<double> lambda(r), full(r, 0.0);
-  std::vector<NumericVector> cache;
-  cache.reserve(r);
-  double weight_sum = 0.0;
+// A list of components list(lambda, U) as weights and factor vectors, and back.
+static void read_components(List components, std::vector<double>& lambda,
+                            std::vector<FactorVectors>& U) {
+  const int r = components.size();
+  lambda.resize(r);
+  U.resize(r);
   for (int i = 0; i < r; ++i) {
     List comp = components[i];
     lambda[i] = as<double>(comp["lambda"]);
-    if (!std::isfinite(lambda[i]) || lambda[i] <= 0.0)
-      stop("GS components must have positive finite weights.");
-    weight_sum += lambda[i];
     List factors = comp["U"];
-    if (factors.size() != d) stop("Component order does not match residual.");
-    for (int k = 0; k < d; ++k) {
+    U[i].resize(factors.size());
+    for (int k = 0; k < factors.size(); ++k) {
       NumericVector u = factors[k];
-      if (u.size() != dims[k]) stop("Component factors have wrong dimensions.");
       U[i][k] = std::vector<double>(u.begin(), u.end());
-      g[i][k].assign(dims[k], 0.0);
     }
-    NumericVector ci = cache_list[i];
-    if (ci.size() != N) stop("Component cache has wrong length.");
-    cache.push_back(ci);
   }
+}
 
-  double* residual_ptr = residual.begin();
-  // ||residual||^2, from previous_objective if given.
-  long double initial_residual_sq = 0.0L;
-  if (previous_objective.isNotNull()) {
-    NumericVector previous(previous_objective.get());
-    if (previous.size() != 1 || !std::isfinite(previous[0]) || previous[0] < 0.0)
-      stop("previous_objective must be one finite nonnegative scalar.");
-    initial_residual_sq = 2.0L * previous[0];
-  } else {
-    for (R_xlen_t j = 0; j < N; ++j)
-      initial_residual_sq += static_cast<long double>(residual_ptr[j] * residual_ptr[j]);
-  }
-  // Small residual: update the components one at a time (see above).
-  const double precision_scale = 64.0 * std::sqrt(std::numeric_limits<double>::epsilon()) * weight_sum;
-  long double residual_norm = std::sqrt(initial_residual_sq);
-  if (previous_objective.isNotNull() &&
-      std::abs(residual_norm - precision_scale) <=
-        8.0L * std::numeric_limits<double>::epsilon() * precision_scale) {
-    // At the threshold, recompute the norm from the residual so that the
-    // choice does not depend on how previous_objective was rounded.
-    initial_residual_sq = 0.0L;
-    for (R_xlen_t j = 0; j < N; ++j)
-      initial_residual_sq += static_cast<long double>(residual_ptr[j] * residual_ptr[j]);
-    residual_norm = std::sqrt(initial_residual_sq);
-  }
-  if (residual_norm <= precision_scale) {
-    List out = clone(components);
-    for (int s = 0; s < r; ++s) {
-      const int i = order[s];
-      List old = out[i];
-      List proposal = rgd_step_fused_cpp(residual, as<List>(old["U"]),
-        as<double>(old["lambda"]), alpha);
-      double next_lambda = as<double>(proposal["lambda"]);
-      List next_U = proposal["U"];
-      if (next_lambda < 0.0) {
-        next_lambda = -next_lambda;
-        NumericVector first = clone(as<NumericVector>(next_U[0]));
-        for (R_xlen_t j = 0; j < first.size(); ++j) first[j] = -first[j];
-        next_U[0] = first;
-      }
-      if (!std::isfinite(next_lambda) || next_lambda <= std::numeric_limits<double>::epsilon())
-        stop("Component %d retracted to a zero/nonfinite tensor.", i + 1);
-      update_rank1_cache_inplace_cpp(residual, cache[i], next_lambda, next_U);
-      out[i] = List::create(Named("lambda") = next_lambda, Named("U") = next_U);
-    }
-    long double residual_sq = 0.0L;
-    for (R_xlen_t j = 0; j < N; ++j)
-      residual_sq += static_cast<long double>(residual_ptr[j] * residual_ptr[j]);
-    return List::create(Named("components") = out,
-      Named("objective") = static_cast<double>(0.5L * residual_sq),
-      Named("sequential_fallback") = true);
-  }
-
-  std::vector<double*> g0(r);
-  std::vector<const double*> u0(r);
+static List write_components(const std::vector<double>& lambda,
+                             const std::vector<FactorVectors>& U) {
+  const int r = lambda.size();
+  List out(r);
   for (int i = 0; i < r; ++i) {
-    g0[i] = g[i][0].data();
-    u0[i] = U[i][0].data();
+    List factors(U[i].size());
+    for (size_t k = 0; k < U[i].size(); ++k) factors[k] = wrap(U[i][k]);
+    out[i] = List::create(Named("lambda") = lambda[i], Named("U") = factors);
   }
-  R_xlen_t lin = 0;
-  if (d == 4 && r == 3) {
-    // Step 1 for rank 3 and order 4, unrolled over the components.
-    for (int i3 = 0; i3 < dims[3]; ++i3)
-      for (int i2 = 0; i2 < dims[2]; ++i2)
-        for (int i1 = 0; i1 < dims[1]; ++i1) {
-          double c0 = 0.0, c1 = 0.0, c2 = 0.0;
-          const double p0 = U[0][1][i1] * U[0][2][i2] * U[0][3][i3];
-          const double p1 = U[1][1][i1] * U[1][2][i2] * U[1][3][i3];
-          const double p2 = U[2][1][i1] * U[2][2][i2] * U[2][3][i3];
-          for (int i0 = 0; i0 < dims[0]; ++i0, ++lin) {
-            const double value = residual_ptr[lin];
-            g0[0][i0] += value * p0; c0 += value * u0[0][i0];
-            g0[1][i0] += value * p1; c1 += value * u0[1][i0];
-            g0[2][i0] += value * p2; c2 += value * u0[2][i0];
-          }
-          const double contracted[3] = {c0, c1, c2};
-          for (int i = 0; i < 3; ++i) {
-            const double u1 = U[i][1][i1], u2 = U[i][2][i2], u3 = U[i][3][i3];
-            g[i][1][i1] += contracted[i] * u2 * u3;
-            g[i][2][i2] += contracted[i] * u1 * u3;
-            g[i][3][i3] += contracted[i] * u1 * u2;
-            full[i] += contracted[i] * u1 * u2 * u3;
-          }
-        }
-  } else {
-    // Step 1, general order and rank: the contraction of each mode-0 fibre
-    // is reused for the other modes.
-    std::vector<int> idx(d, 0);
-    std::vector<double> product(r), contracted(r), pre(d + 1), suf(d + 1);
-    const R_xlen_t fibres = N / dims[0];
-    for (R_xlen_t f = 0; f < fibres; ++f) {
+  return out;
+}
+
+// Contractions of the residual (sum of the components) - observed with the
+// factors of every component: g[i][k] with all factors of component i but
+// u_k, and full[i] with all of them. Returns the objective 0.5 ||residual||^2.
+// One pass over the observed tensor: the residual is formed in blocks of
+// mode-1 fibres, and its products with the factors are matrix products
+// (BLAS dgemm).
+static double residual_contractions(const NumericVector& observed,
+                                    const std::vector<double>& lambda,
+                                    const std::vector<FactorVectors>& U,
+                                    std::vector<FactorVectors>& g,
+                                    std::vector<double>& full) {
+  IntegerVector dims = observed.attr("dim");
+  const int d = dims.size(), r = lambda.size(), p0 = dims[0];
+  const R_xlen_t fibres = observed.size() / p0;
+  // Blocks of about 2^15 entries (256 KB) of the residual.
+  const int block = std::max(1, 32768 / p0);
+  g.assign(r, FactorVectors(d));
+  for (int i = 0; i < r; ++i)
+    for (int k = 0; k < d; ++k) g[i][k].assign(dims[k], 0.0);
+  full.assign(r, 0.0);
+  // U0: the first factors, p0 x r. For the fibres of a block, P holds the
+  // products of the other factors (block x r) and W = P diag(lambda).
+  std::vector<double> U0((R_xlen_t)p0 * r), G0((R_xlen_t)p0 * r, 0.0),
+    P((R_xlen_t)block * r), W((R_xlen_t)block * r), C((R_xlen_t)block * r),
+    residual((R_xlen_t)p0 * block), pre(d + 1), suf(d + 1);
+  for (int i = 0; i < r; ++i)
+    std::copy(U[i][0].begin(), U[i][0].end(), U0.begin() + (R_xlen_t)p0 * i);
+  std::vector<int> idx(d, 0), block_idx(d, 0);
+  const double one = 1.0, zero = 0.0, minus_one = -1.0;
+  const int inc = 1;
+  long double residual_sq = 0.0L;
+  for (R_xlen_t first = 0; first < fibres; first += block) {
+    const int b = std::min<R_xlen_t>(block, fibres - first);
+    block_idx = idx;
+    for (int f = 0; f < b; ++f) {
       for (int i = 0; i < r; ++i) {
-        product[i] = 1.0; contracted[i] = 0.0;
-        for (int k = 1; k < d; ++k) product[i] *= U[i][k][idx[k]];
-      }
-      for (int i0 = 0; i0 < dims[0]; ++i0, ++lin) {
-        const double value = residual_ptr[lin];
-        for (int i = 0; i < r; ++i) {
-          g0[i][i0] += value * product[i];
-          contracted[i] += value * u0[i][i0];
-        }
-      }
-      for (int i = 0; i < r; ++i) {
-        pre[1] = 1.0; suf[d] = 1.0;
-        for (int k = 1; k < d; ++k) pre[k + 1] = pre[k] * U[i][k][idx[k]];
-        for (int k = d - 1; k >= 1; --k) suf[k] = suf[k + 1] * U[i][k][idx[k]];
-        full[i] += contracted[i] * product[i];
-        for (int k = 1; k < d; ++k)
-          g[i][k][idx[k]] += contracted[i] * pre[k] * suf[k + 1];
+        double product = 1.0;
+        for (int k = 1; k < d; ++k) product *= U[i][k][idx[k]];
+        P[f + b * i] = product;
+        W[f + b * i] = lambda[i] * product;
       }
       int k = 1;
       while (k < d && ++idx[k] == dims[k]) { idx[k] = 0; ++k; }
     }
+    // residual = U0 W' - observed, the p0 x b block of the mode-1 unfolding.
+    const int len = p0 * b;
+    std::copy(observed.begin() + first * p0,
+              observed.begin() + first * p0 + len, residual.begin());
+    F77_CALL(dgemm)("N", "T", &p0, &b, &r, &one, U0.data(), &p0, W.data(), &b,
+                    &minus_one, residual.data(), &p0 FCONE FCONE);
+    residual_sq += F77_CALL(ddot)(&len, residual.data(), &inc,
+                                  residual.data(), &inc);
+    // C = residual' U0 (b x r): each fibre contracted with u_1 of each
+    // component. G0 += residual P: the mode-1 contractions.
+    F77_CALL(dgemm)("T", "N", &b, &r, &p0, &one, residual.data(), &p0,
+                    U0.data(), &p0, &zero, C.data(), &b FCONE FCONE);
+    F77_CALL(dgemm)("N", "N", &p0, &r, &b, &one, residual.data(), &p0,
+                    P.data(), &b, &one, G0.data(), &p0 FCONE FCONE);
+    // The other modes, from the contracted fibres.
+    for (int f = 0; f < b; ++f) {
+      for (int i = 0; i < r; ++i) {
+        const double contracted = C[f + b * i];
+        pre[1] = 1.0; suf[d] = 1.0;
+        for (int k = 1; k < d; ++k) pre[k + 1] = pre[k] * U[i][k][block_idx[k]];
+        for (int k = d - 1; k >= 1; --k) suf[k] = suf[k + 1] * U[i][k][block_idx[k]];
+        full[i] += contracted * P[f + b * i];
+        for (int k = 1; k < d; ++k)
+          g[i][k][block_idx[k]] += contracted * pre[k] * suf[k + 1];
+      }
+      int k = 1;
+      while (k < d && ++block_idx[k] == dims[k]) { block_idx[k] = 0; ++k; }
+    }
   }
+  for (int i = 0; i < r; ++i)
+    std::copy(G0.begin() + (R_xlen_t)p0 * i, G0.begin() + (R_xlen_t)p0 * (i + 1),
+              g[i][0].begin());
+  return static_cast<double>(0.5L * residual_sq);
+}
+
+// The contractions g and full as list(g, full), g a list of lists of vectors.
+static List contractions_list(const std::vector<FactorVectors>& g,
+                              const std::vector<double>& full) {
+  List g_list(g.size());
+  for (size_t i = 0; i < g.size(); ++i) {
+    List gi(g[i].size());
+    for (size_t k = 0; k < g[i].size(); ++k) gi[k] = wrap(g[i][k]);
+    g_list[i] = gi;
+  }
+  return List::create(Named("g") = g_list, Named("full") = wrap(full));
+}
+
+// Objective and residual contractions (residual_contractions()) at the start.
+// [[Rcpp::export]]
+List decomposition_contractions_cpp(NumericVector observed, List components) {
+  std::vector<double> lambda, full;
+  std::vector<FactorVectors> U, g;
+  read_components(components, lambda, U);
+  const double objective = residual_contractions(observed, lambda, U, g, full);
+  return List::create(Named("objective") = objective,
+    Named("contractions") = contractions_list(g, full));
+}
+
+// One RGD iteration (step alpha; RGN for alpha = 1) over all components,
+// updated one at a time in the order order_i (one-based), each with the
+// residual that includes the components already updated in this iteration.
+//
+// 1. contractions holds the contractions of the residual with the factors of
+//    every component (residual_contractions()), from
+//    decomposition_contractions_cpp() or the previous iteration.
+// 2. Before component i is updated, the change of each earlier component j,
+//    from T_j to T_j', is added to these contractions exactly:
+//    <T_j' - T_j, ...> needs only inner products of factors, O(r^2 sum p_k)
+//    operations in total.
+// 3. One pass over the observed tensor gives the objective and the
+//    contractions at the new components, for the next iteration.
+//
+// The result equals updating the components one at a time with
+// rgd_step_fused_cpp up to rounding.
+// [[Rcpp::export]]
+List rgd_sweep_gs_batch_cpp(NumericVector observed, List contractions,
+                           List components, IntegerVector order_i,
+                           double alpha) {
+  IntegerVector dims = observed.attr("dim");
+  const int d = dims.size(), r = components.size();
+  std::vector<double> lambda;
+  std::vector<FactorVectors> U;
+  read_components(components, lambda, U);
+  std::vector<FactorVectors> g(r, FactorVectors(d));
+  List g_list = contractions["g"];
+  for (int i = 0; i < r; ++i) {
+    List gi = g_list[i];
+    for (int k = 0; k < d; ++k) g[i][k] = as< std::vector<double> >(gi[k]);
+  }
+  std::vector<double> full = as< std::vector<double> >(contractions["full"]);
 
   // Step 2 and the retractions, in the order order_i.
   std::vector<FactorVectors> updated = U;
@@ -635,9 +635,9 @@ List rgd_sweep_gs_batch_cpp(NumericVector residual, List cache_list,
   std::vector<long double> pre_old(d + 1), pre_new(d + 1),
     suf_old(d + 1), suf_new(d + 1), dot_old(d), dot_new(d);
   for (int s = 0; s < r; ++s) {
-    const int i = order[s];
+    const int i = order_i[s] - 1;
     for (int previous = 0; previous < s; ++previous) {
-      const int j = order[previous];
+      const int j = order_i[previous] - 1;
       for (int k = 0; k < d; ++k) {
         dot_old[k] = 0.0L; dot_new[k] = 0.0L;
         for (int a = 0; a < dims[k]; ++a) {
@@ -671,72 +671,15 @@ List rgd_sweep_gs_batch_cpp(NumericVector residual, List cache_list,
       stop("Component %d retracted to a zero/nonfinite tensor.", i + 1);
   }
 
-  // Step 3: residual and caches in one pass, adding the component changes in
-  // the order order_i.
-  std::vector<int> idx(d, 0);
-  std::vector<double> scale(r);
-  std::vector<double*> ordered_cache(r);
-  std::vector<const double*> ordered_u0(r);
-  for (int s = 0; s < r; ++s) {
-    const int i = order[s];
-    ordered_cache[s] = cache[i].begin();
-    ordered_u0[s] = updated[i][0].data();
-  }
-  long double residual_sq = 0.0L;
-  lin = 0;
-  for (R_xlen_t f = 0; f < N / dims[0]; ++f) {
-    for (int s = 0; s < r; ++s) {
-      const int i = order[s];
-      scale[s] = next_lambda[i];
-      for (int k = 1; k < d; ++k) scale[s] *= updated[i][k][idx[k]];
-    }
-    if (r == 3) {
-      double* cache0 = ordered_cache[0];
-      double* cache1 = ordered_cache[1];
-      double* cache2 = ordered_cache[2];
-      const double* factor0 = ordered_u0[0];
-      const double* factor1 = ordered_u0[1];
-      const double* factor2 = ordered_u0[2];
-      const double scale0 = scale[0], scale1 = scale[1], scale2 = scale[2];
-      for (int i0 = 0; i0 < dims[0]; ++i0, ++lin) {
-        const double value0 = scale0 * factor0[i0];
-        const double value1 = scale1 * factor1[i0];
-        const double value2 = scale2 * factor2[i0];
-        double next_residual = residual_ptr[lin];
-        next_residual += value0 - cache0[lin];
-        next_residual += value1 - cache1[lin];
-        next_residual += value2 - cache2[lin];
-        cache0[lin] = value0; cache1[lin] = value1; cache2[lin] = value2;
-        residual_ptr[lin] = next_residual;
-        residual_sq += static_cast<long double>(next_residual * next_residual);
-      }
-    } else {
-      // General rank.
-      for (int i0 = 0; i0 < dims[0]; ++i0, ++lin) {
-        double next_residual = residual_ptr[lin];
-        for (int s = 0; s < r; ++s) {
-          const double value = scale[s] * ordered_u0[s][i0];
-          next_residual += value - ordered_cache[s][lin];
-          ordered_cache[s][lin] = value;
-        }
-        residual_ptr[lin] = next_residual;
-        residual_sq += static_cast<long double>(next_residual * next_residual);
-      }
-    }
-    int k = 1;
-    while (k < d && ++idx[k] == dims[k]) { idx[k] = 0; ++k; }
-  }
-  List out(r);
-  for (int i = 0; i < r; ++i) {
-    List factors(d);
-    for (int k = 0; k < d; ++k) factors[k] = wrap(updated[i][k]);
-    out[i] = List::create(Named("lambda") = next_lambda[i], Named("U") = factors);
-  }
-  return List::create(Named("components") = out,
-    Named("objective") = static_cast<double>(0.5L * residual_sq),
-    Named("sequential_fallback") = false);
+  // Step 3.
+  std::vector<FactorVectors> next_g;
+  std::vector<double> next_full;
+  const double objective = residual_contractions(observed, next_lambda, updated,
+                                                 next_g, next_full);
+  return List::create(Named("components") = write_components(next_lambda, updated),
+    Named("objective") = objective,
+    Named("contractions") = contractions_list(next_g, next_full));
 }
-
 
 // For a design X (n x prod(p_k), rows vec(X_m)) and factors u_1, ..., u_d,
 // returns d matrices: column j of matrix k holds, for each observation, X_m
@@ -795,4 +738,273 @@ List modewise_design_fibres_cpp(NumericMatrix X, List Ulist) {
   List ans(d);
   for (int k = 0; k < d; ++k) ans[k] = fibres[k];
   return ans;
+}
+
+// Kronecker product of the factors u_from, ..., u_{to - 1}, with the index of
+// u_from fastest (the order of vec()).
+static std::vector<double> kron_factors(const FactorVectors& U, int from,
+                                        int to) {
+  std::vector<double> out(1, 1.0);
+  for (int k = from; k < to; ++k) {
+    std::vector<double> next(out.size() * U[k].size());
+    for (size_t b = 0; b < U[k].size(); ++b)
+      for (size_t a = 0; a < out.size(); ++a)
+        next[a + b * out.size()] = out[a] * U[k][b];
+    out.swap(next);
+  }
+  return out;
+}
+
+// For v indexed by modes from, ..., to - 1 (the first fastest), the
+// contraction of v with the factors of all these modes but mode.
+static std::vector<double> contract_except(const std::vector<double>& v,
+                                           const FactorVectors& U, int from,
+                                           int to, int mode) {
+  std::vector<double> out(U[mode].size(), 0.0);
+  std::vector<int> idx(to, 0);
+  for (size_t lin = 0; lin < v.size(); ++lin) {
+    double weight = v[lin];
+    for (int k = from; k < to; ++k) if (k != mode) weight *= U[k][idx[k]];
+    out[idx[mode]] += weight;
+    int k = from;
+    while (k < to && ++idx[k] == (int)U[k].size()) { idx[k] = 0; ++k; }
+  }
+  return out;
+}
+
+// Householder reflection with first column +-u (u a unit vector): its other
+// columns Q are an orthonormal basis of the complement of u, Q = I[, -1] -
+// v coef', as in .orth_complement_householder() in R/geometry.R.
+static void householder(const std::vector<double>& u, std::vector<double>& v,
+                        std::vector<double>& coef) {
+  const int p = u.size();
+  v = u;
+  v[0] += (u[0] >= 0.0) ? 1.0 : -1.0;
+  double vv = 0.0;
+  for (int a = 0; a < p; ++a) vv += v[a] * v[a];
+  coef.assign(p - 1, 0.0);
+  for (int a = 1; a < p; ++a) coef[a - 1] = 2.0 * v[a] / vv;
+}
+
+// Solves A x = b (A k x k, column-major) as solve() in R: LU factorization by
+// LAPACK dgesv, and an error if the reciprocal condition number estimated by
+// dgecon is below the machine epsilon. b is replaced by x.
+static void solve_linear(std::vector<double> A, std::vector<double>& b,
+                         int k) {
+  double anorm = 0.0;
+  for (int c = 0; c < k; ++c) {
+    double column = 0.0;
+    for (int row = 0; row < k; ++row) column += std::abs(A[row + c * k]);
+    anorm = std::max(anorm, column);
+  }
+  std::vector<int> ipiv(k), iwork(k);
+  std::vector<double> work(4 * k);
+  int nrhs = 1, info = 0;
+  double rcond = 0.0;
+  F77_CALL(dgesv)(&k, &nrhs, A.data(), &k, ipiv.data(), b.data(), &k, &info);
+  if (info == 0)
+    F77_CALL(dgecon)("1", &k, A.data(), &k, &anorm, &rcond, work.data(),
+                     iwork.data(), &info FCONE);
+  if (info != 0 || rcond < std::numeric_limits<double>::epsilon())
+    stop("The restricted tangent normal operator is singular; use a better "
+         "start or set a positive `ridge` in segre_control().");
+}
+
+// y = A x (trans "N") or y = A' x (trans "T") for an m x k matrix A (BLAS
+// dgemv).
+static void matvec(const char* trans, int m, int k, const double* A,
+                   const double* x, double* y) {
+  const double one = 1.0, zero = 0.0;
+  const int inc = 1;
+  F77_CALL(dgemv)(trans, &m, &k, &one, A, &m, x, &inc, &zero, y, &inc FCONE);
+}
+
+// One RGD iteration (step alpha) or RGN iteration (rgn = true, with ridge)
+// of tensor regression over all components, updated one at a time in the
+// order order_i (one-based), each with the residual that includes the
+// components already updated in this iteration. X is n x p_in with rows
+// vec(X_m), Y is the n x q response, and the components have the
+// output_order output modes first, then the input modes.
+//
+// 1. One pass over X computes, for every component and input mode k, the
+//    n x p_k matrix F_k of X_m contracted with the other input factors of the
+//    component. A component keeps its factors until it is updated, so these
+//    are the matrices its update needs. They also give the scores s = X u_in
+//    of the components and the residual R = (fitted - observed).
+// 2. For each component, with u_out the Kronecker product of the output
+//    factors:
+//    RGD: the contractions of the gradient sum_m X_m x R_m with all factors
+//    but one are F_k' R u_out (input modes) and the contractions of R' s
+//    with the other output factors (output modes); the update is that of
+//    decomposition, exact_tangent_hosvd().
+//    RGN: least squares over the tangent space with the other components
+//    fixed, target T = Y - (other components) = lambda s u_out' - R. The
+//    coordinate a and the input coordinates solve the normal equations with
+//    matrix A'A + ridge I, A = [s, F_k Q_k], Q_k the basis of the complement
+//    of u_k (householder()); the output directions are the projections of
+//    the contractions of T' s, divided by ||s||^2 + ridge. These matrices are
+//    returned for their condition numbers.
+// 3. The residual is updated with the new prediction lambda (X u_in) u_out'.
+// [[Rcpp::export]]
+List regression_sweep_cpp(NumericMatrix X, NumericMatrix Y,
+                          List components, IntegerVector order_i,
+                          int output_order, bool rgn, double alpha,
+                          double ridge) {
+  const int n = X.nrow(), r = components.size();
+  std::vector<double> lambda;
+  std::vector<FactorVectors> U;
+  read_components(components, lambda, U);
+  const int d = U[0].size(), d_in = d - output_order;
+  std::vector<int> dims(d);
+  for (int k = 0; k < d; ++k) dims[k] = U[0][k].size();
+  const int p_in = X.ncol();
+  const int q = Y.ncol();
+
+  // Step 1.
+  std::vector< std::vector< std::vector<double> > > F(r,
+    std::vector< std::vector<double> >(d_in));
+  for (int i = 0; i < r; ++i)
+    for (int j = 0; j < d_in; ++j) F[i][j].assign((R_xlen_t)n * dims[output_order + j], 0.0);
+  std::vector<int> idx(d_in, 0);
+  std::vector<double> pre(d_in + 1), suf(d_in + 1);
+  const double* xptr = X.begin();
+  for (R_xlen_t lin = 0; lin < p_in; ++lin) {
+    const double* xcol = xptr + (R_xlen_t)n * lin;
+    for (int i = 0; i < r; ++i) {
+      pre[0] = 1.0; suf[d_in] = 1.0;
+      for (int j = 0; j < d_in; ++j) pre[j + 1] = pre[j] * U[i][output_order + j][idx[j]];
+      for (int j = d_in - 1; j >= 0; --j) suf[j] = U[i][output_order + j][idx[j]] * suf[j + 1];
+      for (int j = 0; j < d_in; ++j) {
+        const double weight = pre[j] * suf[j + 1];
+        double* out = F[i][j].data() + (R_xlen_t)n * idx[j];
+        for (int m = 0; m < n; ++m) out[m] += xcol[m] * weight;
+      }
+    }
+    int j = 0;
+    while (j < d_in && ++idx[j] == dims[output_order + j]) { idx[j] = 0; ++j; }
+  }
+  std::vector< std::vector<double> > S(r, std::vector<double>(n));
+  NumericMatrix R(n, q);
+  for (int i = 0; i < r; ++i) {
+    matvec("N", n, dims[output_order], F[i][0].data(),
+           U[i][output_order].data(), S[i].data());
+    const std::vector<double> u_out = kron_factors(U[i], 0, output_order);
+    for (int b = 0; b < q; ++b)
+      for (int m = 0; m < n; ++m) R(m, b) += lambda[i] * S[i][m] * u_out[b];
+  }
+  for (int b = 0; b < q; ++b)
+    for (int m = 0; m < n; ++m) R(m, b) -= Y(m, b);
+
+  // Steps 2 and 3, in the order order_i.
+  List grams(r);
+  std::vector<double> s_new(n), r_out(n), r_in(q);
+  for (int t = 0; t < r; ++t) {
+    const int i = order_i[t] - 1;
+    const FactorVectors& Ui = U[i];
+    const std::vector<double>& s = S[i];
+    const std::vector<double> u_out = kron_factors(Ui, 0, output_order);
+    matvec("N", n, q, R.begin(), u_out.data(), r_out.data());
+    matvec("T", n, q, R.begin(), s.data(), r_in.data());
+
+    FactorVectors Unew;
+    double lambda_new;
+    if (!rgn) {
+      FactorVectors g(d);
+      double full = 0.0;
+      for (int m = 0; m < n; ++m) full += s[m] * r_out[m];
+      for (int k = 0; k < output_order; ++k)
+        g[k] = contract_except(r_in, Ui, 0, output_order, k);
+      for (int j = 0; j < d_in; ++j) {
+        g[output_order + j].resize(dims[output_order + j]);
+        matvec("T", n, dims[output_order + j], F[i][j].data(), r_out.data(),
+               g[output_order + j].data());
+      }
+      exact_tangent_hosvd(Ui, g, lambda[i], alpha, full, Unew, lambda_new);
+    } else {
+      // Target contractions: T u_out and T' s.
+      double uu = 0.0, ss = 0.0;
+      for (int b = 0; b < q; ++b) uu += u_out[b] * u_out[b];
+      for (int m = 0; m < n; ++m) ss += s[m] * s[m];
+      std::vector<double> t_out(n), t_in(q);
+      for (int m = 0; m < n; ++m) t_out[m] = lambda[i] * s[m] * uu - r_out[m];
+      for (int b = 0; b < q; ++b) t_in[b] = lambda[i] * u_out[b] * ss - r_in[b];
+
+      // A = [s, F_k Q_k], its Gram matrix and A' (T u_out).
+      int df_in = 1;
+      for (int j = 0; j < d_in; ++j) df_in += dims[output_order + j] - 1;
+      std::vector<double> A((R_xlen_t)n * df_in);
+      std::copy(s.begin(), s.end(), A.begin());
+      std::vector< std::vector<double> > hv(d_in), hcoef(d_in);
+      int col = 1;
+      for (int j = 0; j < d_in; ++j) {
+        const int pk = dims[output_order + j];
+        householder(Ui[output_order + j], hv[j], hcoef[j]);
+        std::vector<double> Fv(n);
+        matvec("N", n, pk, F[i][j].data(), hv[j].data(), Fv.data());
+        for (int a = 1; a < pk; ++a, ++col)
+          for (int m = 0; m < n; ++m)
+            A[m + (R_xlen_t)n * col] = F[i][j][m + (R_xlen_t)n * a] - Fv[m] * hcoef[j][a - 1];
+      }
+      // A'A as crossprod() in R: BLAS dsyrk, upper triangle copied.
+      NumericMatrix gram(df_in, df_in);
+      const double one = 1.0, zero = 0.0;
+      F77_CALL(dsyrk)("U", "T", &df_in, &n, &one, A.data(), &n, &zero,
+                      gram.begin(), &df_in FCONE FCONE);
+      for (int c2 = 0; c2 < df_in; ++c2)
+        for (int c1 = c2 + 1; c1 < df_in; ++c1) gram(c1, c2) = gram(c2, c1);
+      std::vector<double> x(df_in);
+      matvec("T", n, df_in, A.data(), t_out.data(), x.data());
+      const double gram_ss = gram(0, 0);
+      for (int c = 0; c < df_in; ++c) gram(c, c) += ridge;
+      grams[i] = gram;
+      solve_linear(std::vector<double>(gram.begin(), gram.end()), x, df_in);
+
+      // The tangent vector (a, w) and its retraction.
+      FactorVectors w(d);
+      std::vector<double> b(d, 0.0);
+      for (int k = 0; k < output_order; ++k) {
+        std::vector<double> v = contract_except(t_in, Ui, 0, output_order, k);
+        double parallel = 0.0;
+        for (int a = 0; a < dims[k]; ++a) parallel += Ui[k][a] * v[a];
+        w[k].resize(dims[k]);
+        for (int a = 0; a < dims[k]; ++a)
+          w[k][a] = (v[a] - parallel * Ui[k][a]) / (gram_ss + ridge);
+      }
+      col = 1;
+      for (int j = 0; j < d_in; ++j) {
+        const int pk = dims[output_order + j];
+        double coef_dot = 0.0;
+        for (int a = 1; a < pk; ++a) coef_dot += hcoef[j][a - 1] * x[col + a - 1];
+        std::vector<double>& wk = w[output_order + j];
+        wk.assign(pk, 0.0);
+        for (int a = 1; a < pk; ++a) wk[a] = x[col + a - 1];
+        for (int a = 0; a < pk; ++a) wk[a] -= hv[j][a] * coef_dot;
+        col += pk - 1;
+      }
+      for (int k = 0; k < d; ++k) {
+        double nrm = 0.0;
+        for (double value : w[k]) nrm = std::hypot(nrm, value);
+        b[k] = nrm;
+      }
+      tangent_hosvd(Ui, x[0], w, b, Unew, lambda_new);
+    }
+    if (lambda_new < 0.0) {
+      lambda_new = -lambda_new;
+      for (double& value : Unew[0]) value = -value;
+    }
+    if (!std::isfinite(lambda_new) || lambda_new <= std::numeric_limits<double>::epsilon())
+      stop("Component %d retracted to a zero/nonfinite tensor.", i + 1);
+
+    // Step 3.
+    const std::vector<double> u_in_new = kron_factors(Unew, output_order, d);
+    const std::vector<double> u_out_new = kron_factors(Unew, 0, output_order);
+    matvec("N", n, p_in, xptr, u_in_new.data(), s_new.data());
+    for (int b = 0; b < q; ++b)
+      for (int m = 0; m < n; ++m)
+        R(m, b) += lambda_new * s_new[m] * u_out_new[b] - lambda[i] * s[m] * u_out[b];
+    U[i] = Unew;
+    lambda[i] = lambda_new;
+  }
+  return List::create(Named("components") = write_components(lambda, U),
+    Named("residual") = R, Named("grams") = grams);
 }

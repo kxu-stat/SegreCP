@@ -3,14 +3,15 @@
 This folder contains the code that produces every figure and table of
 *Guaranteed Noisy CP Tensor Recovery via Riemannian Optimization on the Segre
 Manifold* (NeurIPS 2026): the simulations of Section 5 and Appendix C and the
-trade-data analysis of Section 5 and Appendix D. RGD and RGN are run with the
-`SegreCP` package in this repository; the competing methods are implemented in
-`code/`.
+trade-data analysis of Section 5 and Appendix D. RGD and RGN are run with
+version 0.1.0 of the `SegreCP` package (`SegreCP_0.1.0.tar.gz`); the competing
+methods are implemented in `code/`.
 
 ## Contents
 
 | Path | Content |
 |---|---|
+| `SegreCP_0.1.0.tar.gz` | source of `SegreCP` 0.1.0, the version used for the paper |
 | `run_all.sh` | runs every step below in order |
 | `code/simulations.R` | data generation for the regression simulations |
 | `code/regression_adapters.R` | regression methods: CP-ALS, RGD, RGN, RRR, Tucker-RGD, TT-IHT, HOPLS, and the shared start of CP-ALS, RGD and RGN |
@@ -23,7 +24,7 @@ trade-data analysis of Section 5 and Appendix D. RGD and RGN are run with the
 
 ## Software and hardware
 
-R 4.3.3 with `SegreCP` (this repository), `rTensor` 1.5.0,
+R 4.3.3 with `SegreCP` 0.1.0, `rTensor` 1.5.0,
 `MultiwayRegression` 1.2, `Rcpp` 1.0.12, `ggplot2` 3.4.4 and `scales` 1.3.0;
 the real-data preparation also uses `data.table`, `jsonlite` and `xml2`. All
 reported numbers were computed on one machine with an Intel Xeon 2.1 GHz CPU
@@ -31,8 +32,12 @@ and 8 GB of memory, one fit per core and one BLAS thread.
 
 ```sh
 Rscript -e 'install.packages(c("Rcpp", "rTensor", "MultiwayRegression", "ggplot2", "scales"))'
-R CMD INSTALL .        # SegreCP, from the repository root
+R CMD INSTALL reproducibility/SegreCP_0.1.0.tar.gz   # from the repository root
 ```
+
+Later versions of `SegreCP` compute the same iterates up to rounding in less
+time (from version 0.1.1), so the times in Tables 3–5 and Figure 5 are those
+of version 0.1.0.
 
 ## Running
 
@@ -170,7 +175,7 @@ differences below 1e-7 without noise.
   data: 1/λ_max(X'X)) followed by TT-SVD (Qin and Zhu, 2025). HOPLS: three
   latent blocks (Zhao et al., 2013). Multilinear and TT ranks are 3.
 
-## Implementation notes on SegreCP
+## Implementation notes on SegreCP 0.1.0
 
 - Components are updated one at a time (Gauss–Seidel); each update uses the
   current values of the components already updated in the same iteration.

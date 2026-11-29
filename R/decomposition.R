@@ -91,9 +91,14 @@ segre_decompose <- function(
   } else .resolve_initialization(x, rank, init, init_split, seed, init_args)
   components <- .validate_components(initialization$comps, dim(x), rank)
   component_history <- if (keep_history) list(components) else NULL
-  state <- initialize_decomposition_state_cpp(x, components)
-  caches <- state$caches
-  residual <- state$residual
+  if (method == "rgd" && control$step_rule == "backtracking") {
+    state <- initialize_decomposition_state_cpp(x, components)
+    caches <- state$caches
+    residual <- state$residual
+  } else {
+    state <- decomposition_contractions_cpp(x, components)
+    contractions <- state$contractions
+  }
 
   objective <- numeric(control$max_iter + 1L)
   objective[[1L]] <- state$objective
@@ -109,10 +114,10 @@ segre_decompose <- function(
       # All components in one compiled sweep (src/kernels.cpp).
       alpha <- if (method == "rgn") 1 else .step_at(control, iteration)
       batch <- rgd_sweep_gs_batch_cpp(
-        residual, caches, components, as.integer(order_i), alpha,
-        objective[[iteration]]
+        x, contractions, components, as.integer(order_i), alpha
       )
       components <- batch$components
+      contractions <- batch$contractions
       accepted_steps[iteration, order_i] <- alpha
     } else for (i in order_i) {
       # RGD with backtracking: one component at a time.

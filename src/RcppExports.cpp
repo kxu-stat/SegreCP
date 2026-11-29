@@ -73,19 +73,30 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// rgd_sweep_gs_batch_cpp
-List rgd_sweep_gs_batch_cpp(NumericVector residual, List cache_list, List components, IntegerVector order_i, double alpha, Nullable<NumericVector> previous_objective);
-RcppExport SEXP _SegreCP_rgd_sweep_gs_batch_cpp(SEXP residualSEXP, SEXP cache_listSEXP, SEXP componentsSEXP, SEXP order_iSEXP, SEXP alphaSEXP, SEXP previous_objectiveSEXP) {
+// decomposition_contractions_cpp
+List decomposition_contractions_cpp(NumericVector observed, List components);
+RcppExport SEXP _SegreCP_decomposition_contractions_cpp(SEXP observedSEXP, SEXP componentsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< NumericVector >::type residual(residualSEXP);
-    Rcpp::traits::input_parameter< List >::type cache_list(cache_listSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type observed(observedSEXP);
+    Rcpp::traits::input_parameter< List >::type components(componentsSEXP);
+    rcpp_result_gen = Rcpp::wrap(decomposition_contractions_cpp(observed, components));
+    return rcpp_result_gen;
+END_RCPP
+}
+// rgd_sweep_gs_batch_cpp
+List rgd_sweep_gs_batch_cpp(NumericVector observed, List contractions, List components, IntegerVector order_i, double alpha);
+RcppExport SEXP _SegreCP_rgd_sweep_gs_batch_cpp(SEXP observedSEXP, SEXP contractionsSEXP, SEXP componentsSEXP, SEXP order_iSEXP, SEXP alphaSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< NumericVector >::type observed(observedSEXP);
+    Rcpp::traits::input_parameter< List >::type contractions(contractionsSEXP);
     Rcpp::traits::input_parameter< List >::type components(componentsSEXP);
     Rcpp::traits::input_parameter< IntegerVector >::type order_i(order_iSEXP);
     Rcpp::traits::input_parameter< double >::type alpha(alphaSEXP);
-    Rcpp::traits::input_parameter< Nullable<NumericVector> >::type previous_objective(previous_objectiveSEXP);
-    rcpp_result_gen = Rcpp::wrap(rgd_sweep_gs_batch_cpp(residual, cache_list, components, order_i, alpha, previous_objective));
+    rcpp_result_gen = Rcpp::wrap(rgd_sweep_gs_batch_cpp(observed, contractions, components, order_i, alpha));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -101,6 +112,24 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// regression_sweep_cpp
+List regression_sweep_cpp(NumericMatrix X, NumericMatrix Y, List components, IntegerVector order_i, int output_order, bool rgn, double alpha, double ridge);
+RcppExport SEXP _SegreCP_regression_sweep_cpp(SEXP XSEXP, SEXP YSEXP, SEXP componentsSEXP, SEXP order_iSEXP, SEXP output_orderSEXP, SEXP rgnSEXP, SEXP alphaSEXP, SEXP ridgeSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< NumericMatrix >::type X(XSEXP);
+    Rcpp::traits::input_parameter< NumericMatrix >::type Y(YSEXP);
+    Rcpp::traits::input_parameter< List >::type components(componentsSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type order_i(order_iSEXP);
+    Rcpp::traits::input_parameter< int >::type output_order(output_orderSEXP);
+    Rcpp::traits::input_parameter< bool >::type rgn(rgnSEXP);
+    Rcpp::traits::input_parameter< double >::type alpha(alphaSEXP);
+    Rcpp::traits::input_parameter< double >::type ridge(ridgeSEXP);
+    rcpp_result_gen = Rcpp::wrap(regression_sweep_cpp(X, Y, components, order_i, output_order, rgn, alpha, ridge));
+    return rcpp_result_gen;
+END_RCPP
+}
 
 static const R_CallMethodDef CallEntries[] = {
     {"_SegreCP_tangent_proj_cpp", (DL_FUNC) &_SegreCP_tangent_proj_cpp, 2},
@@ -108,8 +137,10 @@ static const R_CallMethodDef CallEntries[] = {
     {"_SegreCP_make_rank1_vec_cpp", (DL_FUNC) &_SegreCP_make_rank1_vec_cpp, 2},
     {"_SegreCP_update_rank1_cache_inplace_cpp", (DL_FUNC) &_SegreCP_update_rank1_cache_inplace_cpp, 4},
     {"_SegreCP_initialize_decomposition_state_cpp", (DL_FUNC) &_SegreCP_initialize_decomposition_state_cpp, 2},
-    {"_SegreCP_rgd_sweep_gs_batch_cpp", (DL_FUNC) &_SegreCP_rgd_sweep_gs_batch_cpp, 6},
+    {"_SegreCP_decomposition_contractions_cpp", (DL_FUNC) &_SegreCP_decomposition_contractions_cpp, 2},
+    {"_SegreCP_rgd_sweep_gs_batch_cpp", (DL_FUNC) &_SegreCP_rgd_sweep_gs_batch_cpp, 5},
     {"_SegreCP_modewise_design_fibres_cpp", (DL_FUNC) &_SegreCP_modewise_design_fibres_cpp, 2},
+    {"_SegreCP_regression_sweep_cpp", (DL_FUNC) &_SegreCP_regression_sweep_cpp, 8},
     {NULL, NULL, 0}
 };
 

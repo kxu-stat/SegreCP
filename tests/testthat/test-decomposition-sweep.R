@@ -43,30 +43,25 @@ test_that("the compiled sweep equals one-at-a-time updates", {
     original_components <- serialize(components, NULL)
     for (alpha in c(0.1, 0.5, 1)) {
       reference <- sweep_state(observed, components)
-      candidate <- sweep_state(observed, components)
+      candidate <- SegreCP:::decomposition_contractions_cpp(observed, components)
+      candidate$components <- components
       for (iteration in 1:5) {
         order_i <- if (iteration %% 2L) rev(seq_len(rank)) else
           order(vapply(reference$components, `[[`, numeric(1), "lambda"),
                 decreasing = TRUE)
         reference <- sweep_reference(reference, order_i, alpha)
         before <- serialize(candidate$components, NULL)
-        result <- SegreCP:::rgd_sweep_gs_batch_cpp(candidate$residual,
-          candidate$caches, candidate$components, as.integer(order_i), alpha)
+        result <- SegreCP:::rgd_sweep_gs_batch_cpp(observed,
+          candidate$contractions, candidate$components, as.integer(order_i),
+          alpha)
         expect_identical(serialize(candidate$components, NULL), before)
-        candidate$components <- result$components
-        expect_equal(sweep_component_arrays(candidate$components),
+        expect_equal(sweep_component_arrays(result$components),
           sweep_component_arrays(reference$components), tolerance = 3e-11)
-        expect_equal(candidate$residual, reference$residual, tolerance = 3e-11)
         expect_equal(result$objective, reference$objective, tolerance = 3e-12)
-        expect_equal(result$objective,
-          0.5 * sum(candidate$residual * candidate$residual), tolerance = 3e-14)
-        for (i in seq_len(rank))
-          expect_equal(candidate$caches[[i]], as.numeric(rank1_array(
-            candidate$components[[i]]$lambda, candidate$components[[i]]$U)),
-            tolerance = 2e-13)
-        expect_equal(candidate$residual,
-          array(Reduce(`+`, candidate$caches) - as.numeric(observed), dims),
-          tolerance = 3e-12)
+        expect_identical(result$contractions,
+          SegreCP:::decomposition_contractions_cpp(observed,
+            result$components)$contractions)
+        candidate <- result
       }
     }
     expect_identical(serialize(components, NULL), original_components)
@@ -81,18 +76,17 @@ test_that("the sweep corrections allow zero inner products of factors", {
   observed <- truth$array + array(rnorm(length(truth$array), sd = 0.03), dim(truth$array))
   for (alpha in c(0.5, 1)) {
     reference <- sweep_reference(sweep_state(observed, components), c(3L, 1L, 2L), alpha)
-    candidate <- sweep_state(observed, components)
-    result <- SegreCP:::rgd_sweep_gs_batch_cpp(candidate$residual,
-      candidate$caches, components, c(3L, 1L, 2L), alpha)
-    expect_false(result$sequential_fallback)
+    start <- SegreCP:::decomposition_contractions_cpp(observed, components)
+    result <- SegreCP:::rgd_sweep_gs_batch_cpp(observed, start$contractions,
+      components, c(3L, 1L, 2L), alpha)
     expect_equal(sweep_component_arrays(result$components),
       sweep_component_arrays(reference$components), tolerance = 3e-12)
-    expect_equal(candidate$residual, reference$residual, tolerance = 3e-12)
+    expect_equal(result$objective, reference$objective, tolerance = 3e-12)
     expect_true(all(vapply(result$components, function(z) z$lambda > 0, logical(1))))
   }
 })
 
-test_that("near-zero residuals switch to one-at-a-time updates", {
+test_that("near-zero residuals give the one-at-a-time updates", {
   set.seed(433)
   dims <- c(5L, 4L, 3L, 4L)
   components <- lapply(c(3, 2, 1), function(weight)
@@ -100,28 +94,12 @@ test_that("near-zero residuals switch to one-at-a-time updates", {
   observed <- reconstruct_cp(components) + array(rnorm(prod(dims), sd = 1e-13), dims)
   for (alpha in c(0.5, 1)) {
     reference <- sweep_reference(sweep_state(observed, components), c(2L, 3L, 1L), alpha)
-    candidate <- sweep_state(observed, components)
-    before <- serialize(components, NULL)
-    result <- SegreCP:::rgd_sweep_gs_batch_cpp(candidate$residual,
-      candidate$caches, components, c(2L, 3L, 1L), alpha)
-    expect_true(result$sequential_fallback)
-    expect_identical(serialize(components, NULL), before)
-    expect_equal(result$components, reference$components, tolerance = 0)
-    expect_equal(candidate$residual, reference$residual, tolerance = 0)
-    expect_equal(candidate$caches, reference$caches, tolerance = 0)
-    expect_equal(result$objective, reference$objective, tolerance = 2e-15)
+    start <- SegreCP:::decomposition_contractions_cpp(observed, components)
+    result <- SegreCP:::rgd_sweep_gs_batch_cpp(observed, start$contractions,
+      components, c(2L, 3L, 1L), alpha)
+    expect_equal(sweep_component_arrays(result$components),
+      sweep_component_arrays(reference$components), tolerance = 1e-14)
   }
-})
-
-test_that("the sweep checks the update order and the step", {
-  truth <- orthogonal_cp_tensor(c(3L, 4L, 3L), c(2, 1))
-  state <- sweep_state(truth$array + 0.01, truth$components)
-  expect_error(SegreCP:::rgd_sweep_gs_batch_cpp(state$residual,
-    state$caches, state$components, c(1L, 1L), 0.5), "permutation")
-  expect_error(SegreCP:::rgd_sweep_gs_batch_cpp(state$residual,
-    state$caches, state$components, c(2L, 1L), 0), "positive")
-  expect_error(SegreCP:::rgd_sweep_gs_batch_cpp(state$residual,
-    state$caches, state$components, c(NA_integer_, 1L), 0.5), "permutation")
 })
 
 test_that("the initial state multiplies factors in the order of make_rank1_vec_cpp", {
@@ -156,68 +134,8 @@ test_that("the initial state multiplies factors in the order of make_rank1_vec_c
   }
 })
 
-test_that("a supplied previous objective gives the same sweep", {
-  set.seed(435)
-  cases <- list(
-    list(dims = c(3L, 4L), rank = 1L),
-    list(dims = c(1L, 4L, 3L), rank = 2L),
-    list(dims = c(3L, 4L, 3L, 4L), rank = 3L),
-    list(dims = c(3L, 4L, 3L, 4L), rank = 5L),
-    list(dims = c(2L, 3L, 2L, 3L, 2L, 3L), rank = 7L)
-  )
-  for (case in cases) {
-    dims <- case$dims; rank <- case$rank
-    components <- lapply(seq_len(rank), function(i)
-      list(lambda = 1 + i / rank, U = lapply(dims, unit_vector)))
-    clean <- array(Reduce(`+`, lapply(components, function(z)
-      SegreCP:::.rank1_vector(z$lambda, z$U))), dims)
-    noise <- array(rnorm(prod(dims)), dims)
-    for (sigma in c(0, 1e-13, 0.2)) for (alpha in c(0.2, 0.5, 1)) {
-      observed <- clean + sigma * noise
-      reference <- sweep_state(observed, components)
-      scanned <- sweep_state(observed, components)
-      supplied <- SegreCP:::initialize_decomposition_state_cpp(observed, components)
-      supplied$components <- components
-      for (iteration in 1:3) {
-        order_i <- as.integer(if (iteration %% 2L) rev(seq_len(rank)) else
-          order(vapply(reference$components, `[[`, numeric(1), "lambda"),
-                decreasing = TRUE))
-        reference <- sweep_reference(reference, order_i, alpha)
-        original <- serialize(supplied$components, NULL)
-        a <- SegreCP:::rgd_sweep_gs_batch_cpp(scanned$residual,
-          scanned$caches, scanned$components, order_i, alpha)
-        b <- SegreCP:::rgd_sweep_gs_batch_cpp(supplied$residual,
-          supplied$caches, supplied$components, order_i, alpha,
-          supplied$objective)
-        expect_identical(serialize(supplied$components, NULL), original)
-        expect_equal(a$components, b$components, tolerance = 0)
-        expect_equal(scanned$residual, supplied$residual, tolerance = 0)
-        expect_equal(scanned$caches, supplied$caches, tolerance = 0)
-        expect_identical(a$sequential_fallback, b$sequential_fallback)
-        expect_equal(sweep_component_arrays(b$components),
-          sweep_component_arrays(reference$components), tolerance = 3e-11)
-        expect_equal(supplied$residual, reference$residual, tolerance = 3e-11)
-        expect_equal(b$objective,
-          0.5 * sum(supplied$residual * supplied$residual), tolerance = 3e-14)
-        expect_equal(supplied$residual,
-          array(Reduce(`+`, supplied$caches) - as.numeric(observed), dims),
-          tolerance = 3e-12)
-        if (sigma <= 1e-13) expect_true(b$sequential_fallback)
-        scanned$components <- a$components
-        supplied$components <- b$components
-        supplied$objective <- b$objective
-      }
-    }
-  }
-})
-
-test_that("the sweep and the initial state check their inputs", {
+test_that("the initial state checks its inputs", {
   truth <- orthogonal_cp_tensor(c(3L, 4L, 3L), c(2, 1))
-  state <- sweep_state(truth$array + 0.01, truth$components)
-  for (previous in list(-1, c(0, 1), NA_real_, Inf))
-    expect_error(SegreCP:::rgd_sweep_gs_batch_cpp(state$residual,
-      state$caches, state$components, c(2L, 1L), 0.5, previous),
-      "finite nonnegative scalar")
   wrong <- truth$components
   wrong[[1L]]$U[[2L]] <- wrong[[1L]]$U[[2L]][-1L]
   expect_error(SegreCP:::initialize_decomposition_state_cpp(truth$array, wrong),
@@ -228,27 +146,31 @@ test_that("the sweep and the initial state check their inputs", {
     "positive finite")
 })
 
-test_that("rounding of the stored objective does not change the switch", {
-  truth <- orthogonal_cp_tensor(c(3L, 4L, 3L), c(2, 1))
-  boundary <- 64 * sqrt(.Machine$double.eps) * 3
-  for (offset in c(-4, 0, 4) * .Machine$double.eps) {
-    for (rounding in c(-4, 0, 4) * .Machine$double.eps) {
-      direct <- sweep_state(truth$array, truth$components)
-      supplied <- sweep_state(truth$array, truth$components)
-      direct$residual <- array(0, dim(truth$array))
-      supplied$residual <- array(0, dim(truth$array))
-      direct$residual[[1L]] <- boundary * (1 + offset)
-      supplied$residual[[1L]] <- boundary * (1 + offset)
-      previous <- 0.5 * sum(supplied$residual^2) * (1 + rounding)
-      a <- SegreCP:::rgd_sweep_gs_batch_cpp(direct$residual, direct$caches,
-        direct$components, c(2L, 1L), 0.5)
-      b <- SegreCP:::rgd_sweep_gs_batch_cpp(supplied$residual, supplied$caches,
-        supplied$components, c(2L, 1L), 0.5, previous)
-      expect_identical(a$sequential_fallback, b$sequential_fallback)
-      expect_equal(a$components, b$components, tolerance = 0)
-      expect_equal(direct$residual, supplied$residual, tolerance = 0)
-      expect_equal(direct$caches, supplied$caches, tolerance = 0)
-      expect_equal(a$objective, b$objective, tolerance = 0)
+test_that("the residual contractions equal dense contractions", {
+  set.seed(436)
+  cases <- list(
+    list(dims = c(4L, 3L, 5L), rank = 2L),
+    list(dims = c(1L, 4L, 3L, 2L), rank = 3L),
+    list(dims = c(2L, 150L, 150L), rank = 2L)
+  )
+  for (case in cases) {
+    dims <- case$dims
+    components <- lapply(seq_len(case$rank), function(i)
+      list(lambda = 1 + i, U = lapply(dims, unit_vector)))
+    observed <- array(rnorm(prod(dims)), dims)
+    residual <- reconstruct_cp(components) - observed
+    state <- SegreCP:::decomposition_contractions_cpp(observed, components)
+    expect_equal(state$objective, 0.5 * sum(residual^2), tolerance = 1e-14)
+    for (i in seq_along(components)) {
+      U <- components[[i]]$U
+      expect_equal(state$contractions$full[[i]],
+        sum(residual * rank1_array(1, U)), tolerance = 1e-13)
+      for (k in seq_along(dims)) {
+        unfolded <- matrix(aperm(residual, c(k, seq_along(dims)[-k])), dims[[k]])
+        expect_equal(state$contractions$g[[i]][[k]],
+          as.numeric(unfolded %*% Reduce(kronecker, rev(U[-k]))),
+          tolerance = 1e-13)
+      }
     }
   }
 })

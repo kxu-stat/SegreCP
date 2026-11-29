@@ -145,26 +145,38 @@ test_that("integer inputs give the same fit as double inputs", {
   expect_identical(a$fitted_values, b$fitted_values)
 })
 
-test_that("the block solve of the RGN normal equation equals the full solve", {
+test_that("RGN with a ridge solves the regularized tangent least squares", {
   set.seed(7104)
   for (dims in list(c(2L, 3L, 3L, 4L), c(1L, 2L, 1L, 3L),
                    c(2L, 3L, 1L, 1L))) {
-    U <- lapply(dims, unit_vector)
-    X <- matrix(rnorm(50 * prod(dims[3:4])), 50)
-    target <- matrix(rnorm(50 * prod(dims[1:2])), 50)
-    full <- SegreCP:::.tensor_tangent_statistics(X, target, U, dims, 2L,
-      include_gram = TRUE)
-    compact <- SegreCP:::.tensor_tangent_statistics(X, target, U, dims, 2L,
-      include_gram = TRUE, full_gram = FALSE)
-    expect_null(compact$gram)
-    expect_identical(full[c("rhs", "gram_in", "df_in", "df_out")],
-      compact[c("rhs", "gram_in", "df_in", "df_out")])
-    for (ridge in c(0, .01)) {
-      expected <- SegreCP:::.solve_tensor_tangent(full, ridge)
-      actual <- SegreCP:::.solve_tensor_tangent(compact, ridge)
-      expect_identical(actual, expected)
-      expect_equal(actual, as.numeric(solve(full$gram +
-        ridge * diag(nrow(full$gram)), full$rhs)), tolerance = 1e-11)
+    input_dims <- dims[3:4]
+    output_dims <- dims[1:2]
+    init <- list(list(lambda = 1.1, U = lapply(c(input_dims, output_dims),
+                                               unit_vector)))
+    X <- matrix(rnorm(50 * prod(input_dims)), 50)
+    Y <- matrix(rnorm(50 * prod(output_dims)), 50)
+    internal <- SegreCP:::.public_to_internal_components(init, 2L, 2L)[[1]]
+    V <- SegreCP:::.build_tangent_basis(internal$U)
+    dense <- vapply(seq_len(ncol(V)), function(j) {
+      as.numeric(X %*% t(matrix(V[, j], nrow = prod(output_dims))))
+    }, numeric(length(Y)))
+    for (ridge in c(0, .5)) {
+      coordinates <- solve(crossprod(dense) + ridge * diag(ncol(V)),
+                           crossprod(dense, as.numeric(Y)))
+      expected <- SegreCP:::.internal_to_public_components(
+        list(SegreCP:::.retract_tangent_coordinates(internal$U, coordinates)),
+        2L, 2L)[[1]]
+      fit <- segre_regress(X, Y, 1, input_dims, output_dims, method = "rgn",
+        init = init, control = segre_control(max_iter = 1, ridge = ridge,
+          normalize_regression = "none"))
+      expect_equal(as.array(fit), rank1_array(expected$lambda, expected$U),
+                   tolerance = 1e-10)
     }
   }
+  X <- matrix(rnorm(5 * 20), 5)
+  y <- rnorm(5)
+  expect_error(segre_regress(X, y, 1, c(4, 5), method = "rgn",
+    control = segre_control(max_iter = 1)), "singular")
+  expect_true(is.finite(segre_regress(X, y, 1, c(4, 5), method = "rgn",
+    control = segre_control(max_iter = 1, ridge = .1))$normal_condition))
 })

@@ -21,11 +21,19 @@ initialize_decomposition_state_cpp <- function(observed, components) {
     .Call(`_SegreCP_initialize_decomposition_state_cpp`, observed, components)
 }
 
-rgd_sweep_gs_batch_cpp <- function(residual, cache_list, components, order_i, alpha, previous_objective = NULL) {
-    .Call(`_SegreCP_rgd_sweep_gs_batch_cpp`, residual, cache_list, components, order_i, alpha, previous_objective)
+decomposition_contractions_cpp <- function(observed, components) {
+    .Call(`_SegreCP_decomposition_contractions_cpp`, observed, components)
+}
+
+rgd_sweep_gs_batch_cpp <- function(observed, contractions, components, order_i, alpha) {
+    .Call(`_SegreCP_rgd_sweep_gs_batch_cpp`, observed, contractions, components, order_i, alpha)
 }
 
 modewise_design_fibres_cpp <- function(X, Ulist) {
     .Call(`_SegreCP_modewise_design_fibres_cpp`, X, Ulist)
+}
+
+regression_sweep_cpp <- function(X, Y, components, order_i, output_order, rgn, alpha, ridge) {
+    .Call(`_SegreCP_regression_sweep_cpp`, X, Y, components, order_i, output_order, rgn, alpha, ridge)
 }
 
